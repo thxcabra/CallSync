@@ -52,7 +52,7 @@ The UI is in Brazilian Portuguese.
 - On a project's first sync, CallSync creates under a root page you choose: a project page, a **Kanban** database, a **Calendário de Posts** (posts calendar) database and a **Histórico de Calls** (call history) page. The IDs are stored on the project and a "Notion" link is added to its reference links.
 - Each call produces a calendar entry, one Kanban card per task (status, priority, owner, manager, analysts, due date) and a history page with the summary, notes, feedback, tasks and transcript (very long transcripts are cut to fit Notion's 100-block limit per request).
 - Two modes: send everything at once, or open a review modal and pick which items to send. Items already sent are flagged and can be rewritten.
-- Calendar entries and Kanban cards with the same title are archived before being re-created, so re-syncing does not pile up duplicates.
+- Re-syncing a call creates the new pages and then archives the ones CallSync made for that same call, found by their saved IDs. Cards you wrote by hand, or from another call, are never touched.
 
 **Attribution without accounts**
 - There is no login. A "who are you?" picker lists the active rows of the `team_members` table; the choice is kept in `localStorage` and sent as the `x-author-name` header.
@@ -148,6 +148,8 @@ cp .env.example .env
 | `NOTION_API_TOKEN` | yes | Internal integration token. |
 | `NOTION_ROOT_PAGE_ID` | yes | ID of the Notion page under which project workspaces are created (32 hex characters, with or without dashes). |
 | `PORT` | no | API port. Defaults to `3002`. |
+| `HOST` | no | Address the API listens on. Defaults to `127.0.0.1` (this machine only). |
+| `CORS_ORIGINS` | no | Comma-separated frontend origins allowed to call the API. Defaults to `http://localhost:5173,http://127.0.0.1:5173`. |
 | `NODE_ENV` | no | `development` (default), `production` or `test`. |
 
 The backend validates these with zod and exits with the list of invalid fields if something is missing.
@@ -209,9 +211,13 @@ cd frontend && npm run build               # static files in frontend/dist
 
 To type-check only, run `npm run typecheck` in either package.
 
-## Smoke tests
+## Tests
 
-There are no unit tests. `scripts/` holds live smoke tests that **talk to the real services configured in `.env`**. They create rows in your Supabase database and clean up after themselves, and the Gemini checks use API quota. Run them from the repo root against a development project, never against data you care about.
+`cd backend && npm test` checks the Notion sync and the API's access rules against in-memory fakes. It needs no `.env` and reaches no real service.
+
+### Smoke tests
+
+`scripts/` holds live smoke tests that **talk to the real services configured in `.env`**. They create rows in your Supabase database and clean up after themselves, and the Gemini checks use API quota. Run them from the repo root against a development project, never against data you care about.
 
 | Command | What it checks |
 |---|---|
@@ -228,10 +234,10 @@ There are no unit tests. `scripts/` holds live smoke tests that **talk to the re
 
 ## Security notes
 
-CallSync is a prototype meant to run locally or on an internal network. Read this before deploying it anywhere.
+CallSync is a prototype meant to run locally. Read this before deploying it anywhere.
 
-- **No authentication, by design.** Anyone who can reach the API can read and change every project, call and analysis. The `x-author-name` header is attribution, not identity: it is only checked against the list of active team member names.
-- **CORS is open** (`cors()` with no options). Restrict it if the API is reachable from other origins.
+- **No authentication, by design.** The API listens only on `127.0.0.1`. If you change `HOST`, anyone who can reach the API can read and change every project, call and analysis. The `x-author-name` header is attribution, not identity: it is only checked against the list of active team member names.
+- **Only the app's own origin can call the API from a browser** (`CORS_ORIGINS`); requests from other sites get a 403.
 - **The backend uses the Supabase secret key**, which bypasses RLS. Keep it on the server and never expose it to the frontend.
 - **Use a Supabase project dedicated to CallSync.** The RLS policies grant full read and write access on every table, and on the `call-audio` bucket, to any `authenticated` user. Disable public sign-ups in Supabase (Authentication settings) or tighten the policies before putting anything sensitive in it.
 - **Never commit `.env`.** It is in `.gitignore`; keep it that way, and rotate any key that ends up in version control.

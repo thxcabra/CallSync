@@ -1,9 +1,9 @@
-import { Client } from '@notionhq/client';
+import { APIErrorCode, Client, isNotionClientError } from '@notionhq/client';
 import { supabase } from '../lib/supabase.js';
 import { env } from '../lib/env.js';
 import { HttpError } from '../lib/errors.js';
 
-const notion = new Client({ auth: env.NOTION_API_TOKEN });
+const notion = new Client({ auth: env.NOTION_API_TOKEN, baseUrl: env.NOTION_BASE_URL });
 
 // ----------------------------------------------------------------
 // Helpers
@@ -222,18 +222,53 @@ async function getDbSchema(dbId: string): Promise<DbSchema> {
 }
 
 // ----------------------------------------------------------------
-// Deduplication — archive existing by exact title
+// Replacing what a previous sync of the same call created
 // ----------------------------------------------------------------
-async function archiveExistingByTitle(dbId: string, schema: DbSchema, title: string) {
-  try {
-    const res: any = await notion.databases.query({
-      database_id: dbId,
-      filter: { property: schema.titleProp, title: { equals: title } },
-    });
-    for (const page of res.results ?? []) {
-      try { await notion.pages.update({ page_id: page.id, archived: true }); } catch {}
+// Pages are matched by the IDs saved in notion_call_syncs, never by title: a card someone else wrote, or one
+// from another call, may have the same title. Returns item ID -> page IDs, oldest first.
+async function getSyncedPages(callId: string, analysis: any): Promise<Record<string, string[]>> {
+  const { data: syncs, error } = await supabase
+    .from('notion_call_syncs')
+    .select('analysis_id, notion_page_ids')
+    .eq('call_id', callId)
+    .order('synced_at', { ascending: true });
+  if (error) throw new HttpError(500, `Falha ao ler as sincronizações anteriores: ${error.message}`);
+
+  const { data: analyses, error: aErr } = await supabase
+    .from('call_analyses').select('id, tasks').eq('call_id', callId);
+  if (aErr) throw new HttpError(500, `Falha ao ler as análises anteriores: ${aErr.message}`);
+
+  const tasksOf = new Map((analyses ?? []).map((a: any) => [a.id, a.tasks ?? []]));
+  const pages: Record<string, string[]> = {};
+
+  for (const sync of (syncs ?? []) as any[]) {
+    for (const [item, pageId] of Object.entries<string>(sync.notion_page_ids ?? {})) {
+      let current = item;
+      // A new analysis reorders the tasks, so task-0 may be another task now: follow the description.
+      if (item.startsWith('task-') && sync.analysis_id !== analysis.id) {
+        const description = tasksOf.get(sync.analysis_id)?.[parseInt(item.slice(5), 10)]?.description;
+        const idx = (analysis.tasks ?? []).findIndex((t: any) => t.description === description);
+        if (!description || idx < 0) continue;
+        current = `task-${idx}`;
+      }
+      (pages[current] ??= []).push(pageId);
     }
-  } catch {}
+  }
+  return pages;
+}
+
+async function archivePages(pageIds: string[] = []) {
+  for (const page_id of pageIds) {
+    try {
+      const page: any = await notion.pages.retrieve({ page_id });
+      if (page.archived || page.in_trash) continue;
+      await notion.pages.update({ page_id, archived: true });
+    } catch (err) {
+      if (isNotionClientError(err) && err.code === APIErrorCode.ObjectNotFound) continue;
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`Enviado, mas a versão anterior continua no Notion: ${reason}`);
+    }
+  }
 }
 
 // ----------------------------------------------------------------
@@ -260,7 +295,8 @@ export async function getNotionPreview(callId: string) {
     .select('name, client_name, notion_page_id, notion_kanban_db_id')
     .eq('id', (call as any).project_id).single();
 
-  const lastPageIds: Record<string, string> = (lastSync as any)?.notion_page_ids ?? {};
+  const syncedPages = await getSyncedPages(callId, analysis);
+  const lastPageId = (item: string) => syncedPages[item]?.at(-1) ?? null;
   const projectName = (project as any)?.client_name || (project as any)?.name || 'Projeto';
 
   const items: Array<{
@@ -276,7 +312,7 @@ export async function getNotionPreview(callId: string) {
     type: 'calendar',
     label: 'Entrada no Calendário de Posts',
     description: `${new Date((call as any).call_date).toLocaleDateString('pt-BR')}${analysis.sentiment ? ` · ${SENTIMENT_LABELS[analysis.sentiment]}` : ''}`,
-    synced_notion_id: lastPageIds['calendar'] ?? null,
+    synced_notion_id: lastPageId('calendar'),
   });
 
   for (let i = 0; i < (analysis.tasks ?? []).length; i++) {
@@ -290,7 +326,7 @@ export async function getNotionPreview(callId: string) {
       type: 'task',
       label: task.description,
       description: meta.join(' · ') || 'Sem detalhes adicionais',
-      synced_notion_id: lastPageIds[`task-${i}`] ?? null,
+      synced_notion_id: lastPageId(`task-${i}`),
     });
   }
 
@@ -301,7 +337,7 @@ export async function getNotionPreview(callId: string) {
     type: 'history_page',
     label: 'Página no Histórico de Calls',
     description: `Resumo + transcrição · ${noteCount} anotaç${noteCount !== 1 ? 'ões' : 'ão'} · ${fbCount} feedback${fbCount !== 1 ? 's' : ''}`,
-    synced_notion_id: lastPageIds['history'] ?? null,
+    synced_notion_id: lastPageId('history'),
   });
 
   return { call, analysis_id: analysis.id, last_sync: lastSync ?? null, items };
@@ -346,6 +382,8 @@ export async function syncToNotion(
     items = selectedItems;
   }
 
+  const previousPages = await getSyncedPages(callId, analysis);
+
   // Get (or create) project-specific Notion workspace
   const ws = await getProjectWorkspace((call as any).project_id);
 
@@ -360,8 +398,6 @@ export async function syncToNotion(
         const schema = await getDbSchema(ws.calendarDbId);
         const callDate = (call as any).call_date.split('T')[0];
         const title = `${(call as any).title || 'Call'} · ${new Date((call as any).call_date).toLocaleDateString('pt-BR')}`;
-
-        await archiveExistingByTitle(ws.calendarDbId, schema, title);
 
         const sentimentLabel = analysis.sentiment ? SENTIMENT_LABELS[analysis.sentiment] : undefined;
         const properties: Record<string, any> = {
@@ -386,6 +422,7 @@ export async function syncToNotion(
           ] as any,
         });
         notionPageIds[itemId] = page.id;
+        await archivePages(previousPages[itemId]);
         results.push({ item: itemId, notion_id: page.id });
 
       // ── Task ──────────────────────────────────────────────────
@@ -395,8 +432,6 @@ export async function syncToNotion(
         if (!task) continue;
 
         const schema = await getDbSchema(ws.kanbanDbId);
-
-        await archiveExistingByTitle(ws.kanbanDbId, schema, task.description);
 
         const properties: Record<string, any> = {
           [schema.titleProp]: { title: rt(task.description) },
@@ -425,6 +460,7 @@ export async function syncToNotion(
           properties: properties as any,
         });
         notionPageIds[itemId] = page.id;
+        await archivePages(previousPages[itemId]);
         results.push({ item: itemId, notion_id: page.id });
 
       // ── History page ──────────────────────────────────────────
@@ -432,8 +468,6 @@ export async function syncToNotion(
         const sentimentLabel = analysis.sentiment ? SENTIMENT_LABELS[analysis.sentiment] : 'N/A';
         const sentimentEmoji = analysis.sentiment ? SENTIMENT_EMOJIS[analysis.sentiment] : '💬';
         const histTitle = `${projectName} · ${new Date((call as any).call_date).toLocaleDateString('pt-BR')} · ${(call as any).title || 'Call'}`;
-
-        await archiveExistingByTitle(ws.historyPageId as any, { titleProp: 'title', dateProp: null, statusPropName: null, statusPropType: null, defaultStatusValue: null, selectProps: [], allPropNames: new Set() }, histTitle).catch(() => {});
 
         const blocks: any[] = [
           { object: 'block', type: 'callout', callout: {
@@ -512,6 +546,7 @@ export async function syncToNotion(
           children: blocks.slice(0, 99) as any,
         });
         notionPageIds[itemId] = page.id;
+        await archivePages(previousPages[itemId]);
         results.push({ item: itemId, notion_id: page.id });
       }
 
@@ -521,7 +556,7 @@ export async function syncToNotion(
     }
   }
 
-  await supabase.from('notion_call_syncs').insert({
+  const { error: syncErr } = await supabase.from('notion_call_syncs').insert({
     call_id: callId,
     analysis_id: analysis.id,
     synced_items: items,
@@ -530,6 +565,7 @@ export async function syncToNotion(
     notion_page_ids:  notionPageIds,
     author_name: authorName,
   });
+  if (syncErr) throw new HttpError(500, `Enviado ao Notion, mas o registro da sincronização falhou: ${syncErr.message}`);
 
   await supabase
     .from('notion_integrations')
